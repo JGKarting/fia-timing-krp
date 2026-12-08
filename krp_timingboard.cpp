@@ -57,6 +57,9 @@ static DWORD g_popupUntil = 0;
 static SPluginQuad_t g_quads[400];
 static SPluginString_t g_strs[200];
 static int g_nq, g_ns;
+struct Anim { float y = 0; int prevIdx = -1; int dir = 0; DWORD flashT = 0; };   // smooth slide + overtake flash
+static std::map<int, Anim> g_anim;
+static DWORD g_lastTick = 0;
 
 static void ClampStr(char *dst, const char *src, size_t n) { strncpy(dst, src, n - 1); dst[n - 1] = 0; }
 static std::string FmtTime(int ms) {
@@ -78,7 +81,7 @@ static const unsigned long C_PANEL = ABGR(16, 20, 29, 235), C_ROW1 = ABGR(23, 29
     C_PURPLE = ABGR(180, 92, 255), C_GREEN = ABGR(47, 209, 107), C_CYAN = ABGR(39, 196, 255), C_RED = ABGR(255, 77, 77),
     C_BLACK = ABGR(17, 17, 17), C_NAVY = ABGR(10, 22, 50, 240), C_BLUE1 = ABGR(27, 80, 152, 230), C_BLUE2 = ABGR(20, 66, 134, 230),
     C_UP = ABGR(47, 158, 68), C_DN = ABGR(214, 48, 49), C_EQ = ABGR(139, 149, 165), C_WHITEBOX = ABGR(238, 242, 248),
-    C_GOLD = ABGR(240, 192, 80), C_LIME = ABGR(34, 197, 94), C_INK = ABGR(10, 22, 50);
+    C_GOLD = ABGR(240, 192, 80), C_YELLOW = ABGR(255, 212, 0), C_LIME = ABGR(34, 197, 94), C_INK = ABGR(10, 22, 50);
 static unsigned long KartColor(int n) {   // stable colour per race number
     static const unsigned long p[] = {ABGR(255,106,0), ABGR(39,196,255), ABGR(230,50,90), ABGR(47,209,107), ABGR(180,92,255),
         ABGR(255,212,0), ABGR(255,255,255), ABGR(255,158,199), ABGR(0,209,178), ABGR(138,160,255), ABGR(192,255,62), ABGR(255,77,77)};
@@ -160,8 +163,8 @@ EXPORT int Startup(char *) { LoadIni(); return 3; }
 EXPORT void Shutdown() {}
 
 // ================= Race data (all karts in the session) =================
-EXPORT void RaceEvent(void *d, int) { auto *e = (SRaceEvent *)d; g_track = e->m_szTrackName; g_drivers.clear(); g_rows.clear(); g_fastestMs = 0; g_fastestNum = 0; }
-EXPORT void RaceDeinit() { g_drivers.clear(); g_rows.clear(); }
+EXPORT void RaceEvent(void *d, int) { auto *e = (SRaceEvent *)d; g_track = e->m_szTrackName; g_drivers.clear(); g_rows.clear(); g_anim.clear(); g_fastestMs = 0; g_fastestNum = 0; }
+EXPORT void RaceDeinit() { g_drivers.clear(); g_rows.clear(); g_anim.clear(); }
 EXPORT void RaceAddEntry(void *d, int) {
     auto *e = (SRaceAddEntry *)d;
     g_drivers[e->m_iRaceNum].name = e->m_szName; g_drivers[e->m_iRaceNum].cat = e->m_szCategory;
@@ -229,28 +232,36 @@ EXPORT void Draw(int, int *nQuads, void **quads, int *nStrings, void **strings) 
     Text(g_interval ? "INT" : "DIFF", X + W - 27 * S, Y + 28 * S, 13 * S, 1, C_DIM);
     Rect(hx, Y + 46 * S, W - 36 * S, 4 * S, C_LIME);
 
-    // ---- rows ----
-    float y = Y + 56 * S;
-    for (int i = 0; i < rows; i++, y += PITCH) {
+    // ---- rows (slide to new place, flash on overtake) ----
+    DWORD now = GetTickCount();
+    float dt = g_lastTick ? (now - g_lastTick) / 1000.0f : 0.016f;
+    if (dt > 0.1f) dt = 0.1f;
+    g_lastTick = now;
+    const float k = std::min(1.0f, dt * 9.0f), top = Y + 56 * S;
+    for (int i = 0; i < rows; i++) {
         const Row &r = g_rows[i];
+        Anim &a = g_anim[r.num];
+        if (a.prevIdx < 0) { a.y = (float)i; a.prevIdx = i; }
+        else if (i != a.prevIdx) { a.dir = i < a.prevIdx ? 1 : -1; a.flashT = now; a.prevIdx = i; }
+        a.y += ((float)i - a.y) * k;
+        float y = top + a.y * PITCH;
+
         auto it = g_drivers.find(r.num);
         std::string name = it != g_drivers.end() ? it->second.name : "Kart " + std::to_string(r.num);
         if (name.size() > 20) name.resize(20);
         int start = (it != g_drivers.end() && it->second.startPos > 0) ? it->second.startPos : i + 1;
         int ch = start - (i + 1);   // + = places gained
 
-        // position change
         Rect(X, y, 34 * S, RH, ch > 0 ? C_UP : ch < 0 ? C_DN : C_EQ);
         if (ch == 0) Text("-", X + 17 * S, y + 2 * S, 14 * S, 1, C_TXT);
         else {
             Text(std::to_string(ch > 0 ? ch : -ch), X + 5 * S, y + 2 * S, 14 * S, 0, C_TXT);
             Tri(X + 23 * S, y + 7 * S, 8 * S, 7 * S, ch > 0, C_TXT);
         }
-        // position, kart number, name, gap
         Rect(X + 36 * S, y, 24 * S, RH, C_WHITEBOX);
         Text(std::to_string(i + 1), X + 48 * S, y + 2 * S, 14 * S, 1, C_INK);
-        Rect(X + 62 * S, y, 42 * S, RH, C_NAVY);
-        Text(std::to_string(r.num), X + 83 * S, y + 2 * S, 14 * S, 1, C_GOLD);
+        Rect(X + 62 * S, y, 42 * S, RH, C_YELLOW);                       // yellow number box, black number
+        Text(std::to_string(r.num), X + 83 * S, y + 2 * S, 14 * S, 1, C_BLACK);
         unsigned long bg = (i & 1) ? C_BLUE2 : C_BLUE1;
         Rect(X + 106 * S, y, W - 106 * S, RH, bg);
         Text(name, X + 114 * S, y + 2 * S, 14 * S, 0, r.pit ? C_CYAN : C_TXT);
@@ -265,6 +276,22 @@ EXPORT void Draw(int, int *nQuads, void **quads, int *nStrings, void **strings) 
             char b[24]; snprintf(b, sizeof b, "+%.3f", ms / 1000.0); g = b;
         }
         Text(g, X + W - 8 * S, y + 2 * S, 14 * S, 2, gc);
+
+        // overtake flash: green for the kart that moved up, red for the one that lost the place
+        DWORD age = now - a.flashT;
+        if (a.dir != 0 && age < 1500) {
+            float f = 1.0f - (float)age / 1500.0f;
+            if (a.dir > 0) { Rect(X + 36 * S, y, W - 36 * S, RH, ABGR(60, 255, 130, (int)(170 * f))); Rect(X - 5 * S, y, 4 * S, RH, ABGR(60, 255, 130, (int)(255 * f))); }
+            else Rect(X + 36 * S, y, W - 36 * S, RH, ABGR(214, 48, 49, (int)(130 * f)));
+        }
     }
+
+    // ---- footer: session name and track ----
+    float fy = top + rows * PITCH + 2 * S, fx = X + 36 * S, fw = W - 36 * S;
+    std::string trk = g_track.size() > 30 ? g_track.substr(0, 30) : g_track;
+    Rect(fx, fy, fw, 3 * S, C_LIME);
+    Rect(fx, fy + 3 * S, fw, 36 * S, C_NAVY);
+    Text(g_sessionName, fx + fw / 2, fy + 6 * S, 15 * S, 1, C_TXT);
+    Text(trk, fx + fw / 2, fy + 23 * S, 12 * S, 1, C_DIM);
     *nQuads = g_nq; *nStrings = g_ns;
 }
